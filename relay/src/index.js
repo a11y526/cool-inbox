@@ -1,4 +1,4 @@
-// 쿨메신저 쪽지함 중계 서버 (Cloudflare Worker + D1).
+// 쿨메신저 쪽지함 중계 서버 (Cloudflare Worker + D1 + KV).
 //
 // 학교 PC와 휴대폰 사이의 "우편함"만 맡는다.
 // - 오가는 내용은 전부 PC·휴대폰에서 암호화된 상태로만 들어온다. 서버는 열쇠가 없어서 읽을 수 없다.
@@ -16,11 +16,17 @@
 //   DELETE /r/box/:id/:dir/:name        지우기
 //   DELETE /r/box/:id                   우편함 통째로 지우기 (연결 끊기)
 // 열쇠는 Authorization: Bearer <token>. 서버에는 열쇠의 SHA-256만 저장한다.
+//
+// 저장: 목록(이름·크기)은 D1 items, 내용은 KV(FILES)에 "<우편함>/<방향>/<이름>"으로 둔다.
+// KV는 바이트를 그대로 흘려보내서 CPU를 거의 쓰지 않는다. (예전처럼 D1 BLOB에 담으면
+// D1이 숫자 배열로 돌려줘서, 큰 첨부 하나에 무료 요금제 CPU 한도(10ms)를 훌쩍 넘었다.)
+// 예전에 D1 chunks에 담긴 것은 꺼낼 때만 읽어 주고, 새로 넣는 것은 모두 KV로 간다.
+// KV는 값 하나가 25MiB까지이고, 다른 지역에서 넣은 것이 보이기까지 길게는 1분쯤 걸린다.
 
-const MAX_ITEM = 30 * 1024 * 1024; // 한 번에 30MB까지
+const MAX_ITEM = 25 * 1024 * 1024; // 한 번에 25MiB까지 (KV 값 하나의 한도)
 const MAX_ITEMS = 5000; // 한 방향에 쌓일 수 있는 최대 개수
 const ID_RE = /^[A-Za-z0-9_-]{22,64}$/;
-const CHUNK = 1_000_000; // D1 한 줄 크기 제한 때문에 1MB씩 나눠 담는다
+const LEGACY_MAX = 256 * 1024; // 예전 방식(D1)으로 담긴 첨부는 이 크기까지만 꺼내 준다
 const NAME_RE = /^[A-Za-z0-9_.-]{1,80}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
 
@@ -66,11 +72,21 @@ async function listItems(env, box, dir) {
   const r = await env.DB.prepare('SELECT name, size FROM items WHERE box = ? AND dir = ? ORDER BY name LIMIT ?').bind(box, dir, MAX_ITEMS).all();
   return r.results;
 }
+const fileKey = (box, dir, name) => `${box}/${dir}/${name}`;
+
+/** 목록과 내용(KV, 예전 방식의 D1 chunks)을 지운다 */
 async function removeItem(env, box, dir, name) {
   await env.DB.batch([
-    env.DB.prepare('DELETE FROM chunks WHERE box = ? AND dir = ? AND name = ?').bind(box, dir, name),
     env.DB.prepare('DELETE FROM items WHERE box = ? AND dir = ? AND name = ?').bind(box, dir, name),
+    env.DB.prepare('DELETE FROM chunks WHERE box = ? AND dir = ? AND name = ?').bind(box, dir, name), // 예전 방식으로 담긴 것
   ]);
+  await env.FILES.delete(fileKey(box, dir, name));
+}
+
+/** 우편함의 KV 내용을 모두 지운다 (목록은 D1 items에 있으니 그걸 보고 지운다: KV list는 하루 횟수가 적다) */
+async function removeBoxFiles(env, box) {
+  const rows = (await env.DB.prepare('SELECT dir, name FROM items WHERE box = ?').bind(box).all()).results;
+  for (const r of rows) await env.FILES.delete(fileKey(box, r.dir, r.name));
 }
 
 async function handleApi(req, env, parts) {
@@ -94,6 +110,7 @@ async function handleApi(req, env, parts) {
   // 우편함 통째로 지우기
   if (req.method === 'DELETE' && parts.length === 3) {
     if (!(await role(req, meta, '*'))) return err(403, 'forbidden');
+    await removeBoxFiles(env, id);
     await env.DB.batch([
       env.DB.prepare('DELETE FROM chunks WHERE box = ?').bind(id),
       env.DB.prepare('DELETE FROM items WHERE box = ?').bind(id),
@@ -120,22 +137,30 @@ async function handleApi(req, env, parts) {
     if (!len || len > MAX_ITEM) return err(413, 'too-large');
     const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM items WHERE box = ? AND dir = ?').bind(id, dir).first('n');
     if (count >= MAX_ITEMS) return err(507, 'box-full');
-    const buf = new Uint8Array(await req.arrayBuffer());
-    if (buf.length > MAX_ITEM) return err(413, 'too-large');
-    await removeItem(env, id, dir, name); // 같은 이름으로 다시 보내면 덮어쓴다
-    const stmts = [];
-    for (let i = 0, idx = 0; i < buf.length; i += CHUNK, idx++) {
-      stmts.push(env.DB.prepare('INSERT INTO chunks (box, dir, name, idx, data) VALUES (?, ?, ?, ?, ?)').bind(id, dir, name, idx, buf.subarray(i, i + CHUNK)));
-    }
+    if (!req.body) return err(400, 'empty');
+    await env.DB.batch([ // 같은 이름으로 다시 보내면 덮어쓴다 (KV는 put이 덮어쓴다)
+      env.DB.prepare('DELETE FROM items WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name),
+      env.DB.prepare('DELETE FROM chunks WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name),
+    ]);
+    // 내용은 메모리에 모으지 않고 KV로 바로 흘려보낸다
+    await env.FILES.put(fileKey(id, dir, name), req.body);
     // 내용을 다 넣은 뒤에 목록에 올린다: 받는 쪽이 반쯤 들어간 꾸러미를 보지 않게
-    stmts.push(env.DB.prepare('INSERT INTO items (box, dir, name, size, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, dir, name, buf.length, Date.now()));
-    await env.DB.batch(stmts);
+    await env.DB.prepare('INSERT INTO items (box, dir, name, size, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, dir, name, len, Date.now()).run();
     return json({ ok: true }, 201);
   }
   if (req.method === 'GET') {
     if (can !== 'read') return err(403, 'forbidden');
     const item = await env.DB.prepare('SELECT size FROM items WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name).first();
     if (!item) return err(404, 'no-item');
+    const body = await env.FILES.get(fileKey(id, dir, name), 'stream');
+    if (body) return new Response(body, { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(item.size), 'Cache-Control': 'no-store', ...cors } });
+    const legacy = await env.DB.prepare('SELECT 1 FROM chunks WHERE box = ? AND dir = ? AND name = ? LIMIT 1').bind(id, dir, name).first();
+    // 목록에는 있는데 KV에 아직 안 보임: 다른 지역에서 막 넣은 것. 잠시 뒤 다시 받으면 된다.
+    if (!legacy) return err(503, 'not-ready');
+    // 예전 방식(D1 chunks)으로 담긴 것. 큰 첨부(f-)는 꺼내다가 CPU 한도에 걸리므로 410으로 알려 준다
+    // (휴대폰은 410을 받으면 그 꾸러미를 지우고, 첨부는 누를 때 학교 PC에 다시 요청한다).
+    // 쪽지 묶음은 버리면 안 되므로 그대로 꺼내 본다.
+    if (name.startsWith('f-') && item.size > LEGACY_MAX) return err(410, 'legacy-too-big');
     const rows = (await env.DB.prepare('SELECT data FROM chunks WHERE box = ? AND dir = ? AND name = ? ORDER BY idx').bind(id, dir, name).all()).results;
     const out = new Uint8Array(item.size);
     let off = 0;

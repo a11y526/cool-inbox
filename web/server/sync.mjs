@@ -10,13 +10,16 @@ import { attachmentPath, findDb, getBody, listMessages } from './cool.mjs';
 import { driveIndex } from './drive.mjs';
 
 const BATCH = 80; // 쪽지 묶음 크기
-const MAX_FILE = 25 * 1024 * 1024; // 이보다 큰 첨부는 보내지 않는다(중계 서버 한도)
+const MAX_FILE = 24 * 1024 * 1024; // 이보다 큰 첨부는 보내지 않는다(중계 서버 한도 25MiB에서 암호화·포장 여유를 뺀 것)
 const PENDING_MS = 30 * 60 * 1000; // QR을 30분 안에 안 찍으면 그 연결은 버린다
 // 연결 전에 온 쪽지의 첨부도 컴퓨터가 꺼져 있을 때 열 수 있게 미리 보낸다(최근 것부터 조금씩)
 const BACKFILL_MS = 365 * 24 * 3600 * 1000; // 최근 1년치
 const BACKFILL_PER_RUN = 20 * 1024 * 1024; // 1분에 20MB까지
 const BACKLOG_MAX = 300 * 1024 * 1024; // 휴대폰이 아직 안 받아 간 것이 이만큼 쌓이면 잠시 멈춘다
 const DRIVE_EVERY = 10 * 60 * 1000; // 구글 드라이브 백업 확인 간격
+// 첨부를 올리다 실패하면 다음 시도까지 기다린다: 2분, 4분, 8분 … 최대 6시간
+// (예전에는 실패한 같은 파일을 1분마다 끝없이 다시 올렸다)
+const retryAfter = n => Math.min(2 ** n * 60 * 1000, 6 * 3600 * 1000);
 
 export function createSync({ relay, stateFile, log = () => {} }) {
   let state = { pairings: [] };
@@ -63,6 +66,7 @@ export function createSync({ relay, stateFile, log = () => {} }) {
         } else if (d?.type === 'file' && d.key != null && d.name) {
           const want = `${d.key}/${d.name}`;
           if (!p.wanted.includes(want)) p.wanted.push(want);
+          if (p.fileFails) delete p.fileFails[want]; // 휴대폰에서 직접 누르면 기다리지 않고 바로 다시 해 본다
           p.sentFiles = p.sentFiles.filter(x => x !== want); // 다시 달라고 하면 다시 보낸다
         } else if (d?.type === 'resync') {
           p.sent = [];
@@ -104,8 +108,26 @@ export function createSync({ relay, stateFile, log = () => {} }) {
     await rc.put('down', itemName('f'), await seal(p.key, packFile(meta, bytes)));
     p.sentFiles.push(id);
     p.wanted = p.wanted.filter(x => x !== id);
+    if (p.fileFails) delete p.fileFails[id];
     save();
     return bytes.length;
+  }
+
+  /** sendFile과 같지만, 실패해도 다른 첨부·다음 단계는 계속 한다. 실패한 파일은 한동안 쉬었다가 다시 한다. */
+  async function trySendFile(p, rc, m, f) {
+    const id = `${m.key}/${f.name}`;
+    const fail = p.fileFails?.[id];
+    if (fail && Date.now() < fail.next) return 0;
+    try {
+      return await sendFile(p, rc, m, f);
+    } catch (e) {
+      if (e.status === 404 || e.status === 403) throw e; // 우편함이 없어짐: 위에서 처리
+      const n = (fail?.n || 0) + 1;
+      (p.fileFails ||= {})[id] = { n, next: Date.now() + retryAfter(n) };
+      save();
+      log('file failed', id, e.message);
+      return 0;
+    }
   }
 
   async function sendFiles(p, rc, list) {
@@ -117,11 +139,11 @@ export function createSync({ relay, stateFile, log = () => {} }) {
         const id = `${m.key}/${f.name}`;
         if (done.has(id)) {
           // 없다고 알렸던 첨부가 이제 학교 PC에 있으면(쿨메신저에서 내려받으면) 다시 보낸다
-          if (p.missingFiles?.includes(id) && attachmentPath(m.key, f.name)) await sendFile(p, rc, m, f);
+          if (p.missingFiles?.includes(id) && attachmentPath(m.key, f.name)) await trySendFile(p, rc, m, f);
           continue;
         }
         const fits = f.size == null || f.size <= MAX_FILE;
-        if (p.wanted.includes(id) || (m.at && new Date(m.at) >= since && fits)) await sendFile(p, rc, m, f);
+        if (p.wanted.includes(id) || (m.at && new Date(m.at) >= since && fits)) await trySendFile(p, rc, m, f);
         else if (fits && m.at && Date.now() - new Date(m.at) <= BACKFILL_MS) old.push([m, f]);
       }
     }
@@ -134,7 +156,7 @@ export function createSync({ relay, stateFile, log = () => {} }) {
     for (const [m, f] of old) {
       if (budget <= 0) break;
       if (!attachmentPath(m.key, f.name)) continue; // 컴퓨터에 없는 파일은 휴대폰이 요청할 때 알려 준다
-      budget -= await sendFile(p, rc, m, f);
+      budget -= await trySendFile(p, rc, m, f);
     }
   }
 

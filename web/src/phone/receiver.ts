@@ -36,13 +36,32 @@ export function receiver(p: PairingInfo) {
   const rc = relayClient(RELAY, p.id, p.phoneToken);
   const send = async (obj: unknown) => rc.put('up', itemName('u'), await seal(p.key, await packJson(obj)));
   let busy: Promise<number> | null = null;
+  const fails = new Map<string, number>(); // 꾸러미 이름 → 받다가 실패한 횟수
 
   /** 받을 것을 모두 받는다. 새로 받은 쪽지 수를 돌려준다. */
   async function pull(): Promise<number> {
     let added = 0;
     const items = await rc.list('down');
     for (const it of items) {
-      const pkg = await unpack(await open(p.key, await rc.get('down', it.name)));
+      // 꾸러미 하나가 실패해도 나머지는 계속 받는다 (예전에는 하나에서 막히면 뒤에 온 쪽지까지 못 받았다)
+      let pkg: Awaited<ReturnType<typeof unpack>>;
+      try {
+        pkg = await unpack(await open(p.key, await rc.get('down', it.name)));
+      } catch (e) {
+        const status = (e as { status?: number }).status;
+        if (status === 404) continue; // 그 사이 지워짐
+        if (status === 503) continue; // 막 들어와서 아직 안 보임: 다음에 받는다
+        const n = (fails.get(it.name) || 0) + 1;
+        fails.set(it.name, n);
+        // 첨부 꾸러미(f-)가 계속 안 받아지면 버린다: 첨부를 누르면 학교 PC에 다시 요청해서 새로 받는다.
+        // 쪽지 묶음은 버리지 않고 다음에 다시 받는다.
+        if (it.name.startsWith('f-') && (status === 410 || n >= 3)) {
+          await rc.del('down', it.name).catch(() => {});
+          fails.delete(it.name);
+        }
+        continue;
+      }
+      fails.delete(it.name);
       if (pkg.kind === 'json' && pkg.data?.type === 'msgs') {
         const list = pkg.data.list as StoredMessage[];
         // 이미 읽음으로 본 쪽지는 그대로 두기 위해 기존 것과 합친다

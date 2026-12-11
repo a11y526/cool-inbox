@@ -14,5 +14,9 @@
   "d1_databases": [
     // 아직 휴대폰이 받아 가지 않은 암호화된 쪽지·첨부만 잠시 머무는 곳
     { "binding": "DB", "database_name": "cool-inbox-box", "database_id": "3e234f64-dc1a-4da9-a6b9-2535e2583833", "migrations_dir": "migrations" }
+  ],
+  "kv_namespaces": [
+    // 꾸러미 내용(암호화된 쪽지 묶음·첨부). 목록은 D1, 내용은 여기. 휴대폰이 받아 가면 지운다.
+    { "binding": "FILES", "id": "b04e9e95d6d5444dbc0e92e9cc0d8112" }
   ]
 }
