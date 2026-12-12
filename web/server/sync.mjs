@@ -15,6 +15,7 @@ const PENDING_MS = 30 * 60 * 1000; // QR을 30분 안에 안 찍으면 그 연�
 // 연결 전에 온 쪽지의 첨부도 컴퓨터가 꺼져 있을 때 열 수 있게 미리 보낸다(최근 것부터 조금씩)
 const BACKFILL_MS = 365 * 24 * 3600 * 1000; // 최근 1년치
 const BACKFILL_PER_RUN = 20 * 1024 * 1024; // 1분에 20MB까지
+const BACKFILL_PER_DAY = 150; // 하루에 이만큼까지 (중계 서버 KV 무료 하루 쓰기 한도를 지킨다)
 const BACKLOG_MAX = 300 * 1024 * 1024; // 휴대폰이 아직 안 받아 간 것이 이만큼 쌓이면 잠시 멈춘다
 const DRIVE_EVERY = 10 * 60 * 1000; // 구글 드라이브 백업 확인 간격
 // 첨부를 올리다 실패하면 다음 시도까지 기다린다: 2분, 4분, 8분 … 최대 6시간
@@ -153,10 +154,15 @@ export function createSync({ relay, stateFile, log = () => {} }) {
     try { backlog = (await rc.list('down')).reduce((n, it) => n + (it.size || 0), 0); } catch { return; } // 예전 중계 서버면 건너뛴다
     let budget = Math.min(BACKFILL_PER_RUN, BACKLOG_MAX - backlog);
     old.sort((a, b) => new Date(b[0].at) - new Date(a[0].at)); // 최근 것부터
+    const today = new Date().toLocaleDateString('sv');
+    if (p.backfillDay?.day !== today) p.backfillDay = { day: today, n: 0 };
     for (const [m, f] of old) {
       if (budget <= 0) break;
+      if (p.backfillDay.n >= BACKFILL_PER_DAY) break;
       if (!attachmentPath(m.key, f.name)) continue; // 컴퓨터에 없는 파일은 휴대폰이 요청할 때 알려 준다
+      const before = p.sentFiles.length;
       budget -= await trySendFile(p, rc, m, f);
+      if (p.sentFiles.length > before) { p.backfillDay.n++; save(); }
     }
   }
 

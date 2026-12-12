@@ -42,6 +42,8 @@ export function receiver(p: PairingInfo) {
   async function pull(): Promise<number> {
     let added = 0;
     const items = await rc.list('down');
+    // 쪽지 묶음을 먼저 받고 첨부(f-)는 맨 뒤에
+    items.sort((a, b) => Number(a.name.startsWith('f-')) - Number(b.name.startsWith('f-')));
     for (const it of items) {
       // 꾸러미 하나가 실패해도 나머지는 계속 받는다 (예전에는 하나에서 막히면 뒤에 온 쪽지까지 못 받았다)
       let pkg: Awaited<ReturnType<typeof unpack>>;
@@ -50,9 +52,9 @@ export function receiver(p: PairingInfo) {
       } catch (e) {
         const status = (e as { status?: number }).status;
         if (status === 404) continue; // 그 사이 지워짐
-        if (status === 503) continue; // 막 들어와서 아직 안 보임: 다음에 받는다
         const n = (fails.get(it.name) || 0) + 1;
         fails.set(it.name, n);
+        if (status === 503 && n < 5) continue; // 막 들어와서 아직 안 보임: 다음에 받는다
         // 첨부 꾸러미(f-)가 계속 안 받아지면 버린다: 첨부를 누르면 학교 PC에 다시 요청해서 새로 받는다.
         // 쪽지 묶음은 버리지 않고 다음에 다시 받는다.
         if (it.name.startsWith('f-') && (status === 410 || n >= 3)) {
@@ -101,7 +103,12 @@ export function receiver(p: PairingInfo) {
 
   const source: InboxSource = {
     load: async () => {
-      try { await sync(); } catch (e) { if ((e as { status?: number }).status === 404) throw new Error('unpaired'); /* 인터넷이 안 되면 저장된 것만 */ }
+      const stored = await allMessages();
+      try {
+        // 저장된 쪽지가 있으면 5초만 기다리고 먼저 보여 준다(받기는 뒤에서 계속)
+        if (stored.length) await Promise.race([sync(), new Promise(r => setTimeout(r, 5000))]);
+        else await sync();
+      } catch (e) { if ((e as { status?: number }).status === 404) throw new Error('unpaired'); /* 인터넷이 안 되면 저장된 것만 */ }
       return (await allMessages()).map(({ html: _h, ...m }) => m);
     },
     body: async key => (await getMessage(key))?.html ?? '',

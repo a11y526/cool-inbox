@@ -32,6 +32,16 @@ check('같은 이름으로 다시 넣으면 덮어씀', (await call('PUT', `/r/b
 check('휴대폰이 down에서 첨부 지우기', (await call('DELETE', `/r/box/${id}/down/f-big`, phone)).status === 200);
 check('지운 첨부는 404', (await call('GET', `/r/box/${id}/down/f-big`, phone)).status === 404);
 
+const small = crypto.randomBytes(30 * 1024); // 작은 것(64KB 이하)은 D1에 담긴다
+check('PC가 30KB m-small 넣기', (await call('PUT', `/r/box/${id}/down/m-small`, pc, small)).status === 201);
+check('휴대폰이 꺼낸 m-small 내용이 같음', Buffer.from(await (await call('GET', `/r/box/${id}/down/m-small`, phone)).arrayBuffer()).equals(small));
+check('휴대폰이 m-small 지우기', (await call('DELETE', `/r/box/${id}/down/m-small`, phone)).status === 200);
+check('지운 m-small은 404', (await call('GET', `/r/box/${id}/down/m-small`, phone)).status === 404);
+const edge = crypto.randomBytes(64 * 1024); // 딱 64KB
+check('PC가 64KB m-edge 넣기', (await call('PUT', `/r/box/${id}/down/m-edge`, pc, edge)).status === 201);
+check('휴대폰이 꺼낸 m-edge 내용이 같음', Buffer.from(await (await call('GET', `/r/box/${id}/down/m-edge`, phone)).arrayBuffer()).equals(edge));
+check('PC가 30KB m-left 넣어 두기', (await call('PUT', `/r/box/${id}/down/m-left`, pc, crypto.randomBytes(30 * 1024))).status === 201);
+
 check('휴대폰이 up에 넣기', (await call('PUT', `/r/box/${id}/up/h1`, phone, 'hello')).status === 201);
 check('PC가 up 읽기', (await (await call('GET', `/r/box/${id}/up/h1`, pc)).text()) === 'hello');
 check('너무 큰 것 거부 413', (await call('PUT', `/r/box/${id}/down/f-huge`, pc, crypto.randomBytes(26 * 1024 * 1024))).status === 413);

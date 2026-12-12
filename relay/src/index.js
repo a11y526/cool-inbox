@@ -27,6 +27,7 @@ const MAX_ITEM = 25 * 1024 * 1024; // 한 번에 25MiB까지 (KV 값 하나의 �
 const MAX_ITEMS = 5000; // 한 방향에 쌓일 수 있는 최대 개수
 const ID_RE = /^[A-Za-z0-9_-]{22,64}$/;
 const LEGACY_MAX = 256 * 1024; // 예전 방식(D1)으로 담긴 첨부는 이 크기까지만 꺼내 준다
+const SMALL_MAX = 64 * 1024;
 const NAME_RE = /^[A-Za-z0-9_.-]{1,80}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
 
@@ -73,19 +74,23 @@ async function listItems(env, box, dir) {
   return r.results;
 }
 const fileKey = (box, dir, name) => `${box}/${dir}/${name}`;
+const HEX=new Uint8Array(128);for(let i=0;i<10;i++)HEX[48+i]=i;for(let i=0;i<6;i++){HEX[65+i]=10+i;HEX[97+i]=10+i;}
+async function readChunks(env,box,dir,name,size){const rows=(await env.DB.prepare('SELECT hex(data) AS h FROM chunks WHERE box = ? AND dir = ? AND name = ? ORDER BY idx').bind(box,dir,name).all()).results;if(!rows.length)return null;const out=new Uint8Array(size);let off=0;for(const{h}of rows){const n=Math.min(h.length>>1,size-off);for(let i=0;i<n;i++)out[off+i]=(HEX[h.charCodeAt(2*i)]<<4)|HEX[h.charCodeAt(2*i+1)];off+=n;}return out;}
+const bytesResponse=out=>new Response(out,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'no-store',...cors}});
 
 /** 목록과 내용(KV, 예전 방식의 D1 chunks)을 지운다 */
 async function removeItem(env, box, dir, name) {
+  const inD1 = await env.DB.prepare('SELECT 1 FROM chunks WHERE box = ? AND dir = ? AND name = ? LIMIT 1').bind(box, dir, name).first();
   await env.DB.batch([
     env.DB.prepare('DELETE FROM items WHERE box = ? AND dir = ? AND name = ?').bind(box, dir, name),
     env.DB.prepare('DELETE FROM chunks WHERE box = ? AND dir = ? AND name = ?').bind(box, dir, name), // 예전 방식으로 담긴 것
   ]);
-  await env.FILES.delete(fileKey(box, dir, name));
+  if (!inD1) await env.FILES.delete(fileKey(box, dir, name));
 }
 
 /** 우편함의 KV 내용을 모두 지운다 (목록은 D1 items에 있으니 그걸 보고 지운다: KV list는 하루 횟수가 적다) */
 async function removeBoxFiles(env, box) {
-  const rows = (await env.DB.prepare('SELECT dir, name FROM items WHERE box = ?').bind(box).all()).results;
+  const rows = (await env.DB.prepare('SELECT i.dir, i.name FROM items i WHERE i.box = ? AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.box = i.box AND c.dir = i.dir AND c.name = i.name)').bind(box).all()).results;
   for (const r of rows) await env.FILES.delete(fileKey(box, r.dir, r.name));
 }
 
@@ -138,6 +143,17 @@ async function handleApi(req, env, parts) {
     const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM items WHERE box = ? AND dir = ?').bind(id, dir).first('n');
     if (count >= MAX_ITEMS) return err(507, 'box-full');
     if (!req.body) return err(400, 'empty');
+    if (len <= SMALL_MAX) { // 작은 것은 D1에 담는다 (KV 무료 하루 쓰기 한도를 아낀다)
+      const buf = await req.arrayBuffer();
+      if (buf.byteLength !== len) return err(400, 'bad-length');
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM items WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name),
+        env.DB.prepare('DELETE FROM chunks WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name),
+        env.DB.prepare('INSERT INTO chunks (box, dir, name, idx, data) VALUES (?, ?, ?, 0, ?)').bind(id, dir, name, buf),
+        env.DB.prepare('INSERT INTO items (box, dir, name, size, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, dir, name, len, Date.now()),
+      ]);
+      return json({ ok: true }, 201);
+    }
     await env.DB.batch([ // 같은 이름으로 다시 보내면 덮어쓴다 (KV는 put이 덮어쓴다)
       env.DB.prepare('DELETE FROM items WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name),
       env.DB.prepare('DELETE FROM chunks WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name),
@@ -152,6 +168,7 @@ async function handleApi(req, env, parts) {
     if (can !== 'read') return err(403, 'forbidden');
     const item = await env.DB.prepare('SELECT size FROM items WHERE box = ? AND dir = ? AND name = ?').bind(id, dir, name).first();
     if (!item) return err(404, 'no-item');
+    if (item.size <= SMALL_MAX) { const small = await readChunks(env, id, dir, name, item.size); if (small) return bytesResponse(small); }
     const body = await env.FILES.get(fileKey(id, dir, name), 'stream');
     if (body) return new Response(body, { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(item.size), 'Cache-Control': 'no-store', ...cors } });
     const legacy = await env.DB.prepare('SELECT 1 FROM chunks WHERE box = ? AND dir = ? AND name = ? LIMIT 1').bind(id, dir, name).first();
@@ -161,11 +178,7 @@ async function handleApi(req, env, parts) {
     // (휴대폰은 410을 받으면 그 꾸러미를 지우고, 첨부는 누를 때 학교 PC에 다시 요청한다).
     // 쪽지 묶음은 버리면 안 되므로 그대로 꺼내 본다.
     if (name.startsWith('f-') && item.size > LEGACY_MAX) return err(410, 'legacy-too-big');
-    const rows = (await env.DB.prepare('SELECT data FROM chunks WHERE box = ? AND dir = ? AND name = ? ORDER BY idx').bind(id, dir, name).all()).results;
-    const out = new Uint8Array(item.size);
-    let off = 0;
-    for (const r of rows) { const d = new Uint8Array(r.data); out.set(d, off); off += d.length; }
-    return new Response(out, { headers: { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...cors } });
+    return bytesResponse(await readChunks(env, id, dir, name, item.size));
   }
   if (req.method === 'DELETE') {
     if (can !== 'read') return err(403, 'forbidden');
